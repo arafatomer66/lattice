@@ -45,6 +45,8 @@ export interface FieldOptions {
   onDelete?: 'restrict' | 'setNull' | 'cascade';
   /** formula only — the result type the expression engine will produce. */
   resultType?: Exclude<FieldType, 'formula' | 'relation' | 'attachment'>;
+  /** formula only — the expression itself, e.g. `ROUND({qty} * {unit_price}, 2)`. */
+  expression?: string;
 }
 
 export interface FieldDef {

@@ -8,13 +8,17 @@
 
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { getDb } from '../db/pool.ts';
-import { LatticeError } from '../errors.ts';
+import { BadRequestError, ConflictError, LatticeError } from '../errors.ts';
 import { DestructivePlanError, StatementFailedError } from '../ddl/executor.ts';
 import { ValidationError } from '../records/values.ts';
 import * as schema from '../schema/service.ts';
 import * as records from '../records/service.ts';
-import { parseActor, parseListQuery, requireBody } from './parse.ts';
+import { parseActor, parseListQuery, parsePrincipal, requireBody } from './parse.ts';
 import type { DdlPlan } from '../ddl/plan.ts';
+import { FormulaError } from '../formula/ast.ts';
+import { FUNCTION_NAMES } from '../formula/functions.ts';
+import { validateExpression } from '../formula/dependencies.ts';
+import * as permissions from '../permissions/service.ts';
 
 /** Plans go over the wire without their undo SQL, which is internal. */
 function planView(plan: DdlPlan) {
@@ -123,42 +127,141 @@ export function createServer(): Express {
     res.status(204).end();
   });
 
+  /**
+   * Check a formula without saving it, so the designer can validate as the user
+   * types. Returns the fields the expression reads, which is what draws the
+   * "depends on" list.
+   */
+  server.post('/api/apps/:appId/tables/:tableId/formula/check', async (req, res) => {
+    const body = requireBody(req.body);
+    const { table } = await records.resolveTable(getDb(), req.params.appId, req.params.tableId);
+
+    try {
+      const { dependsOn } = validateExpression(String(body['expression'] ?? ''), table.fields);
+      res.json({ valid: true, dependsOn });
+    } catch (error) {
+      if (!(error instanceof FormulaError)) throw error;
+      res.json({ valid: false, message: error.message, position: error.position });
+    }
+  });
+
+  /** The function list, so the designer does not have to hard-code it. */
+  server.get('/api/formula/functions', (_req, res) => {
+    res.json({ functions: FUNCTION_NAMES });
+  });
+
+  // -- Roles and permissions ----------------------------------------------
+
+  server.get('/api/apps/:appId/roles', async (req, res) => {
+    await schema.getApp(getDb(), req.params.appId);
+    res.json({ roles: await permissions.store.listRoles(getDb(), req.params.appId) });
+  });
+
+  server.post('/api/apps/:appId/roles', async (req, res) => {
+    const body = requireBody(req.body);
+    const name = String(body['name'] ?? '').trim();
+    if (name === '') throw new BadRequestError('Role name is required');
+
+    await schema.getApp(getDb(), req.params.appId);
+    try {
+      res.status(201).json(await permissions.store.insertRole(getDb(), req.params.appId, name));
+    } catch (error) {
+      // Role names are unique per app; a clash is the caller's to fix, not a fault.
+      if ((error as { code?: string }).code === '23505') {
+        throw new ConflictError(`A role called "${name}" already exists in this app`);
+      }
+      throw error;
+    }
+  });
+
+  server.delete('/api/apps/:appId/roles/:roleId', async (req, res) => {
+    await permissions.requireRole(getDb(), req.params.appId, req.params.roleId);
+    await permissions.store.deleteRole(getDb(), req.params.roleId);
+    res.status(204).end();
+  });
+
+  /** Everything a role may do, in one call — what the permissions matrix renders from. */
+  server.get('/api/apps/:appId/roles/:roleId/permissions', async (req, res) => {
+    const role = await permissions.requireRole(getDb(), req.params.appId, req.params.roleId);
+    res.json({
+      role,
+      tables: await permissions.store.listTablePermissions(getDb(), role.id),
+      fields: await permissions.store.listFieldPermissions(getDb(), role.id),
+    });
+  });
+
+  server.put('/api/apps/:appId/roles/:roleId/tables/:tableId', async (req, res) => {
+    const body = requireBody(req.body);
+    const role = await permissions.requireRole(getDb(), req.params.appId, req.params.roleId);
+    const { table } = await records.resolveTable(getDb(), req.params.appId, req.params.tableId);
+
+    res.json(
+      await permissions.store.upsertTablePermission(getDb(), role.id, {
+        tableId: table.id,
+        canCreate: body['canCreate'] === true,
+        canRead: body['canRead'] === true,
+        canUpdate: body['canUpdate'] === true,
+        canDelete: body['canDelete'] === true,
+        rowFilter: permissions.validateRowFilter(body['rowFilter'], table),
+      }),
+    );
+  });
+
+  server.put('/api/apps/:appId/roles/:roleId/fields/:fieldId', async (req, res) => {
+    const body = requireBody(req.body);
+    const role = await permissions.requireRole(getDb(), req.params.appId, req.params.roleId);
+    const access = permissions.assertValidAccess(body['access']);
+
+    await permissions.store.setFieldAccess(getDb(), role.id, req.params.fieldId, access);
+    res.json({ fieldId: req.params.fieldId, access });
+  });
+
   // -- Records ------------------------------------------------------------
 
   const recordBase = '/api/apps/:appId/tables/:tableId/records';
 
   server.get(recordBase, async (req, res) => {
     const query = parseListQuery(req.query as Record<string, unknown>);
-    res.json(await records.listRecords(getDb(), req.params.appId, req.params.tableId, query));
+    const principal = parsePrincipal(req.get('x-lattice-role'));
+    res.json(await records.listRecords(getDb(), principal, req.params.appId, req.params.tableId, query));
   });
 
   server.post(recordBase, async (req, res) => {
     const body = requireBody(req.body);
     const actor = parseActor(req.get('x-lattice-user'));
+    const principal = parsePrincipal(req.get('x-lattice-role'));
     res.status(201).json(
-      await records.createRecord(req.params.appId, req.params.tableId, body, actor),
+      await records.createRecord(principal, req.params.appId, req.params.tableId, body, actor),
     );
   });
 
   server.get(`${recordBase}/:id`, async (req, res) => {
-    res.json(await records.getRecord(getDb(), req.params.appId, req.params.tableId, req.params.id));
+    const principal = parsePrincipal(req.get('x-lattice-role'));
+    res.json(
+      await records.getRecord(getDb(), principal, req.params.appId, req.params.tableId, req.params.id),
+    );
   });
 
   server.patch(`${recordBase}/:id`, async (req, res) => {
     const body = requireBody(req.body);
     const actor = parseActor(req.get('x-lattice-user'));
+    const principal = parsePrincipal(req.get('x-lattice-role'));
     res.json(
-      await records.updateRecord(req.params.appId, req.params.tableId, req.params.id, body, actor),
+      await records.updateRecord(principal, req.params.appId, req.params.tableId, req.params.id, body, actor),
     );
   });
 
   server.delete(`${recordBase}/:id`, async (req, res) => {
-    await records.deleteRecord(req.params.appId, req.params.tableId, req.params.id);
+    const principal = parsePrincipal(req.get('x-lattice-role'));
+    await records.deleteRecord(principal, req.params.appId, req.params.tableId, req.params.id);
     res.status(204).end();
   });
 
   server.post(`${recordBase}/:id/restore`, async (req, res) => {
-    res.json(await records.restoreRecord(req.params.appId, req.params.tableId, req.params.id));
+    const principal = parsePrincipal(req.get('x-lattice-role'));
+    res.json(
+      await records.restoreRecord(principal, req.params.appId, req.params.tableId, req.params.id),
+    );
   });
 
   server.use((_req, res) => {
@@ -187,6 +290,13 @@ function errorHandler(error: unknown, _req: Request, res: Response, next: NextFu
     // because retrying with ?confirm=true is the documented next step.
     res.status(409).json({
       error: { code: 'confirmationRequired', message: error.message },
+    });
+    return;
+  }
+
+  if (error instanceof FormulaError) {
+    res.status(422).json({
+      error: { code: 'invalidFormula', message: error.message, position: error.position },
     });
     return;
   }

@@ -121,8 +121,14 @@ describe('coerceRecord', () => {
     expect([...values.keys()]).toEqual(['qty']);
   });
 
-  it('never writes a read-only field, even when one is supplied', () => {
-    const { values } = coerceRecord(fields, { name: 'a', seq: 99 }, { partial: false });
+  it('refuses a write to a read-only field rather than dropping it silently', () => {
+    expect(() => coerceRecord(fields, { name: 'a', seq: 99 }, { partial: false })).toThrow(
+      /seq: is read-only/,
+    );
+  });
+
+  it('never writes a read-only field when it is simply absent', () => {
+    const { values } = coerceRecord(fields, { name: 'a' }, { partial: false });
     expect(values.has('seq')).toBe(false);
   });
 

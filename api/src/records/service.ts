@@ -23,6 +23,45 @@ import {
   type ListQuery,
 } from './query.ts';
 import { coerceRecord, ValidationError } from './values.ts';
+import { computeFormulas } from '../formula/dependencies.ts';
+import {
+  assertAllowed,
+  resolve as resolvePermissions,
+  unwritableKeys,
+  visibleTable,
+  writableTable,
+} from '../permissions/service.ts';
+import { ADMIN, type Principal } from '../permissions/types.ts';
+import { FormulaError, type FormulaValue } from '../formula/ast.ts';
+
+/**
+ * Formula fields are plain columns written on save, so every write has to
+ * recompute them — against the row as it will be, not as it was.
+ *
+ * `existing` is null on create. On update it is the current row, because a
+ * formula reading a field the caller did not touch still needs its value.
+ */
+function withFormulas(
+  table: TableDef,
+  supplied: ReadonlyMap<string, unknown>,
+  existing: Row | null,
+): Map<string, unknown> {
+  const values = new Map(supplied);
+  if (!table.fields.some((f) => f.type === 'formula')) return values;
+
+  const context = new Map<string, FormulaValue>();
+  for (const field of table.fields) {
+    const value = supplied.has(field.physicalName)
+      ? supplied.get(field.physicalName)
+      : (existing?.[field.physicalName] ?? null);
+    context.set(field.physicalName, value as FormulaValue);
+  }
+
+  for (const [name, value] of computeFormulas(table.fields, context)) {
+    values.set(name, value);
+  }
+  return values;
+}
 
 export interface RecordView {
   readonly id: string;
@@ -82,16 +121,59 @@ export async function resolveTable(
   return { app, table };
 }
 
+/**
+ * Everything a request needs before it can touch rows: the app, the full table,
+ * what this principal may do, and the two projections of the table that make
+ * enforcement automatic downstream.
+ */
+async function context(
+  db: Queryable,
+  principal: Principal,
+  appId: string,
+  tableId: string,
+  action: 'create' | 'read' | 'update' | 'delete',
+) {
+  const { app, table } = await resolveTable(db, appId, tableId);
+  const permissions = await resolvePermissions(db, principal, appId, tableId);
+  assertAllowed(permissions, action, table);
+
+  return {
+    app,
+    table,
+    permissions,
+    visible: visibleTable(table, permissions),
+    writable: writableTable(table, permissions),
+    scope: permissions.table.rowFilter,
+  };
+}
+
+/** Reject an attempt to write a field this principal may only read, by name. */
+function assertWritable(
+  table: TableDef,
+  permissions: Awaited<ReturnType<typeof resolvePermissions>>,
+  payload: Record<string, unknown>,
+): void {
+  const blocked = unwritableKeys(table, permissions, payload);
+  if (blocked.length > 0) {
+    throw new ValidationError(blocked.map((field) => ({ field, message: 'is read-only for your role' })));
+  }
+}
+
 export async function listRecords(
   db: Queryable,
+  principal: Principal,
   appId: string,
   tableId: string,
   query: ListQuery,
 ): Promise<ListResult> {
-  const { app, table } = await resolveTable(db, appId, tableId);
+  const { app, visible, scope } = await context(db, principal, appId, tableId, 'read');
 
-  const list = buildList(app.schemaName, table, query);
-  const count = buildCount(app.schemaName, table, query);
+  // The role's row filter is merged into the caller's, not applied instead of
+  // it, so narrowing a view can never widen what the role can see.
+  const scoped: ListQuery = { ...query, filters: [...scope, ...(query.filters ?? [])] };
+
+  const list = buildList(app.schemaName, visible, scoped);
+  const count = buildCount(app.schemaName, visible, scoped);
 
   const [rows, totals] = await Promise.all([
     db.query<Row>(list.text, list.values),
@@ -99,7 +181,7 @@ export async function listRecords(
   ]);
 
   return {
-    records: rows.rows.map((r) => toView(table, r)),
+    records: rows.rows.map((r) => toView(visible, r)),
     total: Number(totals.rows[0]?.total ?? 0),
     limit: clampLimit(query.limit),
     offset: Math.max(Math.trunc(query.offset ?? 0), 0),
@@ -108,36 +190,45 @@ export async function listRecords(
 
 export async function getRecord(
   db: Queryable,
+  principal: Principal,
   appId: string,
   tableId: string,
   id: string,
 ): Promise<RecordView> {
-  const { app, table } = await resolveTable(db, appId, tableId);
-  const query = buildGet(app.schemaName, table, id);
+  const { app, visible, scope } = await context(db, principal, appId, tableId, 'read');
+  const query = buildGet(app.schemaName, visible, id, scope);
 
   const { rows } = await db.query<Row>(query.text, query.values);
   const row = rows[0];
   if (row === undefined) throw new NotFoundError('Record');
-  return toView(table, row);
+  return toView(visible, row);
 }
 
 export async function createRecord(
+  principal: Principal,
   appId: string,
   tableId: string,
   payload: Record<string, unknown>,
   actor: string | null,
 ): Promise<RecordView> {
   return withTransaction(async (tx) => {
-    const { app, table } = await resolveTable(tx, appId, tableId);
-    const { values } = coerceRecord(table.fields, payload, { partial: false });
-    const query = buildInsert(app.schemaName, table, values, actor);
+    const { app, table, permissions, visible, writable } =
+      await context(tx, principal, appId, tableId, 'create');
+
+    assertWritable(table, permissions, payload);
+    const { values } = coerceRecord(writable.fields, payload, { partial: false });
+
+    // Formulas run over the whole table, not the writable projection — a
+    // computed column is the app's to write regardless of the role.
+    const query = buildInsert(app.schemaName, visible, withFormulas(table, values, null), actor);
 
     const { rows } = await translate(table, () => tx.query<Row>(query.text, query.values));
-    return toView(table, rows[0]!);
+    return toView(visible, rows[0]!);
   });
 }
 
 export async function updateRecord(
+  principal: Principal,
   appId: string,
   tableId: string,
   id: string,
@@ -145,43 +236,70 @@ export async function updateRecord(
   actor: string | null,
 ): Promise<RecordView> {
   return withTransaction(async (tx) => {
-    const { app, table } = await resolveTable(tx, appId, tableId);
-    const { values } = coerceRecord(table.fields, payload, { partial: true });
+    const { app, table, permissions, visible, writable, scope } =
+      await context(tx, principal, appId, tableId, 'update');
+
+    assertWritable(table, permissions, payload);
+    const { values } = coerceRecord(writable.fields, payload, { partial: true });
 
     if (values.size === 0) {
       // Nothing to write, but the caller still expects the current record back.
-      return getRecord(tx, appId, tableId, id);
+      return getRecord(tx, principal, appId, tableId, id);
     }
 
-    const query = buildUpdate(app.schemaName, table, id, values, actor);
+    // Formulas may read fields this update did not touch, so the current row is
+    // needed before they can be recomputed.
+    const hasFormulas = table.fields.some((f) => f.type === 'formula');
+    let existing: Row | null = null;
+    if (hasFormulas) {
+      const current = buildGet(app.schemaName, table, id, scope);
+      const { rows } = await tx.query<Row>(current.text, current.values);
+      existing = rows[0] ?? null;
+      if (existing === null) throw new NotFoundError('Record');
+    }
+
+    const query = buildUpdate(
+      app.schemaName,
+      visible,
+      id,
+      withFormulas(table, values, existing),
+      actor,
+      scope,
+    );
     const { rows } = await translate(table, () => tx.query<Row>(query.text, query.values));
 
     const row = rows[0];
     if (row === undefined) throw new NotFoundError('Record');
-    return toView(table, row);
+    return toView(visible, row);
   });
 }
 
-export async function deleteRecord(appId: string, tableId: string, id: string): Promise<void> {
-  const { app, table } = await resolveTable(getDb(), appId, tableId);
-  const query = buildSoftDelete(app.schemaName, table, id);
+export async function deleteRecord(
+  principal: Principal,
+  appId: string,
+  tableId: string,
+  id: string,
+): Promise<void> {
+  const { app, table, scope } = await context(getDb(), principal, appId, tableId, 'delete');
+  const query = buildSoftDelete(app.schemaName, table, id, scope);
 
   const { rows } = await getDb().query(query.text, query.values);
   if (rows.length === 0) throw new NotFoundError('Record');
 }
 
 export async function restoreRecord(
+  principal: Principal,
   appId: string,
   tableId: string,
   id: string,
 ): Promise<RecordView> {
-  const { app, table } = await resolveTable(getDb(), appId, tableId);
-  const query = buildRestore(app.schemaName, table, id);
+  const { app, table, visible, scope } = await context(getDb(), principal, appId, tableId, 'update');
+  const query = buildRestore(app.schemaName, visible, id, scope);
 
   const { rows } = await translate(table, () => getDb().query<Row>(query.text, query.values));
   const row = rows[0];
   if (row === undefined) throw new NotFoundError('Record');
-  return toView(table, row);
+  return toView(visible, row);
 }
 
 // ---------------------------------------------------------------------------

@@ -134,9 +134,10 @@ export interface CoercedInput {
  * Coerce a whole record payload.
  *
  * Unknown keys are rejected rather than ignored: silently dropping a field the
- * caller thought they set is the kind of bug that only surfaces days later.
- * Read-only fields are skipped rather than rejected when absent, so a client
- * can round-trip a record it just fetched.
+ * caller thought they set is the kind of bug that only surfaces days later. A
+ * read-only field is rejected for the same reason — accepting `total: 999` and
+ * then returning `total: 42` is worse than saying no. Clients round-tripping a
+ * record they fetched should omit the computed fields.
  */
 export function coerceRecord(
   fields: readonly FieldDef[],
@@ -154,7 +155,12 @@ export function coerceRecord(
   }
 
   for (const field of fields) {
-    if (READ_ONLY_TYPES.has(field.type)) continue;
+    if (READ_ONLY_TYPES.has(field.type)) {
+      if (Object.hasOwn(payload, field.physicalName)) {
+        errors.push({ field: field.physicalName, message: 'is read-only' });
+      }
+      continue;
+    }
 
     const present = Object.hasOwn(payload, field.physicalName);
     if (!present) {

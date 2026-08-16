@@ -12,6 +12,7 @@
 import { withTransaction, type Queryable } from '../db/pool.ts';
 import { BadRequestError, ConflictError, NotFoundError } from '../errors.ts';
 import { allocateName, isSafeDefault, slugify } from '../ddl/identifiers.ts';
+import { validateExpression } from '../formula/dependencies.ts';
 import { planFieldChange } from '../ddl/diff.ts';
 import { runPlan } from '../ddl/executor.ts';
 import {
@@ -67,7 +68,50 @@ export interface FieldPatch {
 // Validation
 // ---------------------------------------------------------------------------
 
-function validateSpec(spec: FieldSpec, siblingTables: readonly TableDef[]): void {
+/**
+ * A formula is checked against the fields it will live beside, not just its own
+ * syntax — an expression referring to a column that is not there, or one that
+ * closes a dependency cycle through another formula, is a definition-time
+ * error. Catching it here means no row can ever hit it at save time.
+ */
+function validateFormula(
+  spec: FieldSpec,
+  physicalName: string,
+  tableFields: readonly FieldDef[],
+): void {
+  const expression = spec.options?.expression;
+  if (expression === undefined || expression.trim() === '') {
+    throw new BadRequestError(`Formula field "${spec.label}" needs an expression`);
+  }
+  if (spec.options?.resultType === undefined) {
+    throw new BadRequestError(`Formula field "${spec.label}" needs a result type`);
+  }
+
+  const self: FieldDef = {
+    id: `pending_${physicalName}`,
+    label: spec.label,
+    physicalName,
+    type: 'formula',
+    required: false,
+    unique: false,
+    defaultValue: null,
+    options: spec.options,
+  };
+
+  try {
+    validateExpression(expression, [...tableFields.filter((f) => f.physicalName !== physicalName), self], self);
+  } catch (error) {
+    throw new BadRequestError(
+      error instanceof Error ? error.message : `Invalid formula for "${spec.label}"`,
+    );
+  }
+}
+
+function validateSpec(
+  spec: FieldSpec,
+  siblingTables: readonly TableDef[],
+  tableFields: readonly FieldDef[] = [],
+): void {
   if (typeof spec.label !== 'string' || spec.label.trim() === '') {
     throw new BadRequestError('Field label is required');
   }
@@ -121,6 +165,12 @@ function validateSpec(spec: FieldSpec, siblingTables: readonly TableDef[]): void
   if (spec.unique === true && (spec.type === 'multiSelect' || spec.type === 'attachment')) {
     throw new BadRequestError(`A ${spec.type} field cannot be unique`);
   }
+
+  // A formula is written by the app on every save, so a NOT NULL on it would
+  // fail whenever the expression legitimately produces a blank.
+  if (spec.type === 'formula' && spec.required === true) {
+    throw new BadRequestError(`Formula field "${spec.label}" cannot be required`);
+  }
 }
 
 function toFieldDef(spec: FieldSpec, physicalName: string): Omit<FieldDef, 'id'> {
@@ -133,6 +183,11 @@ function toFieldDef(spec: FieldSpec, physicalName: string): Omit<FieldDef, 'id'>
     defaultValue: spec.defaultValue ?? null,
     options: spec.options ?? {},
   };
+}
+
+/** A FieldDef for a spec that has not been inserted yet, for validation only. */
+function toFieldDefWithId(spec: FieldSpec, physicalName: string): FieldDef {
+  return { id: `pending_${physicalName}`, ...toFieldDef(spec, physicalName) };
 }
 
 function resolverFor(tables: readonly TableDef[]): TableResolver {
@@ -214,11 +269,22 @@ export async function createTable(
     // `id` and never collides with `_id`, and two fields called "Name" become
     // `name` and `name_2`.
     const taken: string[] = [...SYSTEM_COLUMNS];
-    const fields: FieldDef[] = [];
-    for (const spec of specs) {
+    const allocated = specs.map((spec) => {
       const name = allocateName(spec.label, taken);
       assertNotSystemColumn(name);
       taken.push(name);
+      return { spec, name };
+    });
+
+    // Formulas are checked once every name is allocated, because an expression
+    // refers to the physical names of its neighbours.
+    const draft = allocated.map(({ spec, name }) => toFieldDefWithId(spec, name));
+    for (const { spec, name } of allocated) {
+      if (spec.type === 'formula') validateFormula(spec, name, draft);
+    }
+
+    const fields: FieldDef[] = [];
+    for (const { spec, name } of allocated) {
       fields.push(await store.insertField(tx, row.id, toFieldDef(spec, name)));
     }
 
@@ -292,11 +358,15 @@ export async function addField(tableId: string, spec: FieldSpec): Promise<FieldD
     const app = await getApp(tx, table.appId);
     const siblings = await store.listTables(tx, table.appId);
 
-    validateSpec(spec, siblings);
+    validateSpec(spec, siblings, table.fields);
 
     const taken = [...SYSTEM_COLUMNS, ...table.fields.map((f) => f.physicalName)];
     const physicalName = allocateName(spec.label, taken);
     assertNotSystemColumn(physicalName);
+
+    if (spec.type === 'formula') {
+      validateFormula(spec, physicalName, [...table.fields, toFieldDefWithId(spec, physicalName)]);
+    }
 
     const field = await store.insertField(tx, tableId, toFieldDef(spec, physicalName));
     await runPlan(tx, addColumn(app, table, field, resolverFor(siblings)));
@@ -354,7 +424,20 @@ export async function updateFieldById(
         options: next.options,
       },
       siblings,
+      table.fields,
     );
+
+    if (next.type === 'formula') {
+      validateFormula(
+        {
+          label: next.label,
+          type: 'formula',
+          options: next.options,
+        },
+        next.physicalName,
+        [...table.fields.filter((f) => f.id !== fieldId), next],
+      );
+    }
 
     // Identity columns cannot be backfilled from another column's values, and
     // turning an existing column into one would renumber every row.

@@ -7,6 +7,7 @@
  */
 
 import { BadRequestError } from '../errors.ts';
+import { ADMIN, type Principal } from '../permissions/types.ts';
 import { FILTER_OPS, type Filter, type FilterOp, type ListQuery, type Sort } from '../records/query.ts';
 
 const OPS: ReadonlySet<string> = new Set(FILTER_OPS);
@@ -97,6 +98,19 @@ const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 export function parseActor(header: unknown): string | null {
   const value = asString(header);
   return value !== undefined && UUID.test(value) ? value : null;
+}
+
+/**
+ * Which role, if any, this request is acting as.
+ *
+ * No header means administrator. That is the right default while there is no
+ * authentication: it keeps the designer usable, and it is a single obvious
+ * place to replace once real sign-in exists rather than a rule spread across
+ * every handler.
+ */
+export function parsePrincipal(header: unknown): Principal {
+  const value = asString(header);
+  return value !== undefined && UUID.test(value) ? { kind: 'role', roleId: value } : ADMIN;
 }
 
 export function requireBody(body: unknown): Record<string, unknown> {

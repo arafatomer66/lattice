@@ -41,7 +41,7 @@ describe.skipIf(!DB_TESTS_ENABLED)('API end to end', () => {
   let orderRecordId: string;
 
   beforeAll(async () => {
-    await bootstrapCatalog(getDb());
+    await bootstrapCatalog();
     server = createServer().listen(0);
     await new Promise((resolve) => server.once('listening', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

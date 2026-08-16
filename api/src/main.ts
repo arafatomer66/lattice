@@ -12,7 +12,7 @@ const PORT = Number(process.env['PORT'] ?? 4400);
 async function main(): Promise<void> {
   // The catalog is created on boot rather than by a migration command, because
   // it is fixed, tiny, and idempotent — there is nothing to version yet.
-  await bootstrapCatalog(getPool());
+  await bootstrapCatalog();
 
   const server = createServer().listen(PORT, () => {
     console.log(`[lattice] api listening on http://localhost:${PORT}`);

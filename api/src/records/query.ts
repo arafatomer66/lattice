@@ -80,6 +80,21 @@ function likeEscape(value: string): string {
   return value.replace(/([\\%_])/g, '\\$1');
 }
 
+/**
+ * The type a field behaves as when it is being compared.
+ *
+ * Formula and autonumber are read-only to a writer, but they are ordinary
+ * columns to a reader — filtering a computed total against a number has to work,
+ * and coercing through the write-side rules would refuse it as read-only.
+ */
+function comparableField(field: FieldDef): FieldDef {
+  if (field.type === 'formula') {
+    return { ...field, type: field.options.resultType ?? 'text', required: false };
+  }
+  if (field.type === 'autonumber') return { ...field, type: 'integer', required: false };
+  return { ...field, required: false };
+}
+
 function filterValue(field: FieldDef | null, op: FilterOp, raw: unknown): unknown {
   // System columns and comparison against them are passed through as given;
   // Postgres will reject a malformed timestamp with a clear enough message.
@@ -87,7 +102,7 @@ function filterValue(field: FieldDef | null, op: FilterOp, raw: unknown): unknow
   if (raw === null) return null;
   // Substring matching is a text operation whatever the underlying type is.
   if (op === 'contains' || op === 'startsWith' || op === 'endsWith') return String(raw);
-  return coerceValue({ ...field, required: false }, raw);
+  return coerceValue(comparableField(field), raw);
 }
 
 function renderFilter(table: TableDef, filter: Filter, params: Params): string {
@@ -230,12 +245,31 @@ export function buildCount(schema: string, table: TableDef, query: ListQuery): S
   };
 }
 
-export function buildGet(schema: string, table: TableDef, id: string): SqlQuery {
+/**
+ * Extra clauses a row-level permission filter contributes.
+ *
+ * The same filters that scope a list also scope a get, an update and a delete —
+ * a row a role cannot see must also be a row it cannot change, and enforcing
+ * that in the WHERE clause means there is no check to forget.
+ */
+function scopeClauses(table: TableDef, scope: readonly Filter[] | undefined, params: Params): string {
+  const clauses = (scope ?? []).map((filter) => renderFilter(table, filter, params));
+  return clauses.length === 0 ? '' : ` AND ${clauses.join(' AND ')}`;
+}
+
+export function buildGet(
+  schema: string,
+  table: TableDef,
+  id: string,
+  scope?: readonly Filter[],
+): SqlQuery {
+  const params = new Params();
+  const idParam = params.next(id);
   return {
     text:
       `SELECT ${selectedColumns(table)} FROM ${qualify(schema, table.physicalName)} ` +
-      `WHERE ${quoteIdent('_id')} = $1`,
-    values: [id],
+      `WHERE ${quoteIdent('_id')} = ${idParam}${scopeClauses(table, scope, params)}`,
+    values: params.values,
   };
 }
 
@@ -272,6 +306,7 @@ export function buildUpdate(
   id: string,
   values: ReadonlyMap<string, unknown>,
   actor: string | null,
+  scope?: readonly Filter[],
 ): SqlQuery {
   const params = new Params();
   const assignments = Array.from(values, ([name, value]) => `${quoteIdent(name)} = ${params.next(value)}`);
@@ -281,29 +316,46 @@ export function buildUpdate(
 
   const text =
     `UPDATE ${qualify(schema, table.physicalName)} SET ${assignments.join(', ')} ` +
-    `WHERE ${quoteIdent('_id')} = ${params.next(id)} AND ${quoteIdent('_deleted_at')} IS NULL ` +
+    `WHERE ${quoteIdent('_id')} = ${params.next(id)} AND ${quoteIdent('_deleted_at')} IS NULL` +
+    `${scopeClauses(table, scope, params)} ` +
     `RETURNING ${selectedColumns(table)}`;
 
   return { text, values: params.values };
 }
 
 /** Soft delete. The row stays, so the audit trail and any relation to it survive. */
-export function buildSoftDelete(schema: string, table: TableDef, id: string): SqlQuery {
+export function buildSoftDelete(
+  schema: string,
+  table: TableDef,
+  id: string,
+  scope?: readonly Filter[],
+): SqlQuery {
+  const params = new Params();
+  const idParam = params.next(id);
   return {
     text:
       `UPDATE ${qualify(schema, table.physicalName)} SET ${quoteIdent('_deleted_at')} = now() ` +
-      `WHERE ${quoteIdent('_id')} = $1 AND ${quoteIdent('_deleted_at')} IS NULL ` +
+      `WHERE ${quoteIdent('_id')} = ${idParam} AND ${quoteIdent('_deleted_at')} IS NULL` +
+      `${scopeClauses(table, scope, params)} ` +
       `RETURNING ${quoteIdent('_id')}`,
-    values: [id],
+    values: params.values,
   };
 }
 
-export function buildRestore(schema: string, table: TableDef, id: string): SqlQuery {
+export function buildRestore(
+  schema: string,
+  table: TableDef,
+  id: string,
+  scope?: readonly Filter[],
+): SqlQuery {
+  const params = new Params();
+  const idParam = params.next(id);
   return {
     text:
       `UPDATE ${qualify(schema, table.physicalName)} SET ${quoteIdent('_deleted_at')} = NULL ` +
-      `WHERE ${quoteIdent('_id')} = $1 AND ${quoteIdent('_deleted_at')} IS NOT NULL ` +
+      `WHERE ${quoteIdent('_id')} = ${idParam} AND ${quoteIdent('_deleted_at')} IS NOT NULL` +
+      `${scopeClauses(table, scope, params)} ` +
       `RETURNING ${selectedColumns(table)}`,
-    values: [id],
+    values: params.values,
   };
 }
