@@ -24,14 +24,18 @@ It is **the 80% of FileMaker that people actually use**, deliberately scoped dow
 | API | Express 5 + TypeScript (strict), ESM |
 | DB | Postgres 16 |
 | Tests | vitest |
-| Web | Angular (Phase 3+, not started) |
+| Web | Angular 22, standalone + signals, hand-written SCSS, no UI library |
 
-Node 24.18.0. Postgres runs in Docker on **port 5440**.
+Postgres runs in Docker on **port 5440**. The API listens on 4400, the UI on 4200.
 
-**No build step.** Node 24 executes TypeScript directly, so relative imports name
-`.ts` files and `tsc` is only ever run as `--noEmit`. Two consequences worth knowing
-before editing: Node's strip-only mode rejects TypeScript **parameter properties**
-(`constructor(readonly x: T)`) and enums, so classes declare their fields explicitly.
+Node 24.18.0.
+
+**The API has no build step.** Node 24 executes its TypeScript directly, so relative
+imports there name `.ts` files and `tsc` is only ever run as `--noEmit`. One
+consequence worth knowing before editing `api/`: Node's strip-only mode rejects
+TypeScript **parameter properties** (`constructor(readonly x: T)`) and enums, so
+classes declare their fields explicitly. The web app builds normally through the
+Angular CLI and has neither restriction.
 
 Express rather than NestJS, which the first draft of this file assumed. NestJS wants
 decorators and an emit step, both of which fight the no-build setup, and the HTTP
@@ -64,11 +68,36 @@ lattice/
         values.ts           JSON -> bind values, per-field errors
         query.ts            the query builder
         service.ts          CRUD, plus PG constraint violations -> field messages
+      formula/              the expression engine
+        ast.ts              node types, FormulaValue, FormulaError
+        parser.ts           tokeniser + Pratt parser
+        functions.ts        the library, and the coercion rules it follows
+        evaluate.ts         evaluating against one row
+        dependencies.ts     ordering, cycle detection, computing a whole row
+      permissions/
+        types.ts            the model, and why its two defaults are opposite
+        store.ts            roles, table permissions, field access
+        service.ts          resolving a principal, projecting a table to it
       schema/service.ts     the designer's backend
       http/
         app.ts              Express routes
-        parse.ts            query-string parsing
+        parse.ts            query-string parsing, principal resolution
       testing/              fixtures and DB helpers for tests
+  web/
+    scripts/smoke.mjs       drives the real UI in headless Chrome over CDP
+    src/app/
+      core/
+        api.ts              typed client for the whole API
+        models.ts           mirrors of the API shapes
+        schema-store.ts     per-app schema + roles, provided by the shell
+      pages/
+        apps.page.ts        the app list
+        app-shell.page.ts   sidebar, and the "viewing as" role switch
+        designer.page.ts    tables and fields
+        field-dialog.ts     the field editor, and the migration preview
+        records.page.ts     the generated list, filters, sorting, paging
+        record-dialog.ts    the generated form
+        roles.page.ts       the permission matrix
 ```
 
 ## Locked design decisions
@@ -127,36 +156,47 @@ lattice/
 
 ## Status
 
-**Phases 1 and 2 complete.** `npm run test:db` is 306 tests green; `npm test` is 257
-without a database. `npm start` serves the API on 4400 and `npm run demo` drives the
-whole thing end to end.
+**All six phases complete.**
 
-Phase 1 — metadata model and DDL generator — done, including `plan.ts`, `diff.ts`,
-`generator.ts`, `executor.ts`, and integration tests that execute the generated SQL
-against live Postgres and assert on `information_schema`.
+- `npm test` — 415 unit tests, no database
+- `npm run test:db` — 500 tests, adding live Postgres
+- `cd web && npm run smoke` — 31 checks driving the real UI in headless Chrome
 
-Phase 2 — dynamic CRUD API — done: catalog tables, schema service, query builder,
-record service, Express routes, and an end-to-end HTTP suite.
+Both servers run: `api` on 4400, `web` on 4200 with a dev proxy. `npm run demo`
+in `api/` drives the whole thing from the terminal instead.
 
-Next, in order:
+| Phase | Where it lives |
+|---|---|
+| 1 Metadata + DDL generator | `api/src/metadata`, `api/src/ddl` |
+| 2 Dynamic CRUD API | `api/src/records`, `api/src/schema`, `api/src/http` |
+| 3 Schema designer UI | `web/src/app/pages/designer.page.ts`, `field-dialog.ts` |
+| 4 List + form renderer | `web/src/app/pages/records.page.ts`, `record-dialog.ts` |
+| 5 Expression engine | `api/src/formula` |
+| 6 Roles + permissions | `api/src/permissions`, `web/src/app/pages/roles.page.ts` |
 
-1. **Phase 3, schema designer UI** — Angular over the endpoints that already exist.
-   The preview endpoint (`POST .../fields/:id/preview`) is the interesting one: it
-   returns the SQL and the warnings so the designer can show them before committing.
-2. **Phase 4, list + form renderer** — driven by `GET /api/apps/:id/schema`.
-3. Multiple named views per table, and saved filters. The query builder already
-   takes the shape a saved view would store.
-4. CSV import/export, and the audit log with revert. `Statement.undo` and `invert()`
-   were built with revert in mind.
+Worth picking up next, roughly in order of payoff:
+
+1. **Authentication.** The only thing standing between this and being usable by
+   more than one person. `Principal` in `api/src/permissions/types.ts` is the
+   single seam — it is resolved from a header today, and real sign-in replaces
+   that one function.
+2. **Multiple named views per table**, with saved filters. The query builder
+   already takes exactly the shape a saved view would store.
+3. **CSV import and export.**
+4. **The audit log with revert.** `Statement.undo` and `invert()` exist for it.
+5. **File storage behind `attachment`.** It stores JSON metadata today and
+   nothing puts a file anywhere.
 
 Known gaps, deliberate:
 
-- No authentication. `_created_by` / `_updated_by` come from an `x-lattice-user`
-  header, validated as a UUID and otherwise treated as anonymous. Phase 6.
-- `formula` fields map to a physical column and validate as read-only, but nothing
-  computes them yet. That is Phase 5.
-- `attachment` stores JSON metadata; there is no file storage behind it.
-- No rate limiting or request logging. Neither belongs before there is a deployment.
+- Adding a formula to a table that already has rows does not backfill them; the
+  column fills in on each row's next write. Backfilling would mean running the
+  expression over every row inside the migration, which is a different kind of
+  operation from a DDL plan.
+- No rate limiting, request logging or CORS config. None of it belongs before
+  there is a deployment.
+- The relation picker loads the first 200 related rows. Fine for the shape of app
+  this builds; it needs a typeahead before it is not.
 
 ## Phase roadmap
 
@@ -164,12 +204,13 @@ Known gaps, deliberate:
 |---|---|---|
 | 1 | Metadata model + DDL generator | done |
 | 2 | Dynamic CRUD API — query builder over generated tables | done |
-| 3 | Schema designer UI | 1.5 wk |
-| 4 | List + form renderer | 1.5 wk |
-| 5 | Expression engine | 2 wk |
-| 6 | Roles + field-level permissions | 1 wk |
+| 3 | Schema designer UI | done |
+| 4 | List + form renderer | done |
+| 5 | Expression engine | done |
+| 6 | Roles + field-level permissions | done |
 
-Phases 1–4 alone give a working internal-tool builder. That is the real milestone.
+All six are built. Phases 1–4 were the milestone that mattered: a working
+internal-tool builder.
 
 ## V1 feature scope
 
@@ -202,7 +243,18 @@ npm test             # unit tests, no DB needed
 npm run test:db      # includes integration tests against live Postgres
 npm run typecheck
 npm run db:reset     # drop the volume and start clean
+
+cd web
+npm install
+npm start            # UI on 4200, proxying /api to 4400
+npm run build
+npm run smoke        # drives the real UI in headless Chrome; both servers must be up
 ```
+
+The smoke test needs Chrome at the usual macOS path and both servers running. It
+covers what nothing else can: that the app boots in a browser, that the migration
+preview shows real SQL before a destructive change, and that the formula editor
+validates as you type.
 
 ## API
 
@@ -219,11 +271,22 @@ table id from another app 404s rather than leaking.
 | PATCH DELETE | `/apps/:appId/tables/:tableId` | patch takes `label`, `physicalName` |
 | POST | `/apps/:appId/tables/:tableId/fields` | |
 | POST | `.../fields/:fieldId/preview` | dry run: SQL + warnings, changes nothing |
+| POST | `.../formula/check` | validate an expression, get the fields it reads |
+| GET | `/formula/functions` | the function list, so the UI need not hard-code it |
 | PATCH | `.../fields/:fieldId` | `?confirm=true` for destructive changes |
 | DELETE | `.../fields/:fieldId` | |
 | GET POST | `.../records` | list takes `filter` `sort` `limit` `offset` `search` `includeDeleted` |
 | GET PATCH DELETE | `.../records/:id` | delete is soft |
 | POST | `.../records/:id/restore` | |
+| GET POST | `/apps/:appId/roles` | |
+| DELETE | `/apps/:appId/roles/:roleId` | |
+| GET | `/apps/:appId/roles/:roleId/permissions` | the whole matrix in one call |
+| PUT | `/apps/:appId/roles/:roleId/tables/:tableId` | CRUD flags + `rowFilter` |
+| PUT | `/apps/:appId/roles/:roleId/fields/:fieldId` | `hidden` / `read` / `write` |
+
+Two headers, both placeholders for real authentication: `x-lattice-user` stamps
+`_created_by` / `_updated_by`, and `x-lattice-role` acts as that role. Neither
+present means administrator.
 
 `filter` is URL-encoded JSON: `[{"field":"status","op":"eq","value":"draft"}]`.
 Operators: `eq neq gt gte lt lte contains startsWith endsWith in notIn isEmpty
@@ -248,3 +311,8 @@ request, 404 not found, 409 conflict or confirmation required, 422 validation.
 - No parameter properties in constructors — Node's strip-only mode rejects them.
 - Values reaching Postgres are bind parameters, always. `quoteLiteral` exists only
   for DDL, which cannot bind.
+- The web app is standalone components and signals throughout — no NgModules, no
+  RxJS beyond `firstValueFrom` in the API client, no UI library. Styles are one
+  hand-written system in `styles.scss`; components add only layout of their own.
+- `routerLink` paths are absolute. Relative ones broke the moment a route gained
+  an optional segment, which is exactly the bug the browser smoke test caught.

@@ -52,22 +52,34 @@ Foreign-key constraints:
 
 ## Status
 
-**Phases 1 and 2 complete.** The API runs, and 306 tests cover it.
+**All six phases complete.** 500 API tests and 31 browser checks.
 
 | Phase | What | State |
 |---|---|---|
 | 1 | Metadata model + DDL generator | done |
 | 2 | Dynamic CRUD API | done |
-| 3 | Schema designer UI | not started |
-| 4 | List + form renderer | not started |
-| 5 | Expression engine | not started |
-| 6 | Roles + field-level permissions | not started |
+| 3 | Schema designer UI | done |
+| 4 | List + form renderer | done |
+| 5 | Expression engine | done |
+| 6 | Roles + field-level permissions | done |
 
-What works today: create apps, tables and fields; 17 field types including relations
-with real foreign keys; edit a field's type with the existing data migrated through a
-whitelisted cast; full record CRUD with filtering, sorting, search, pagination and
-soft delete plus restore; per-field validation errors; and a dry-run endpoint that
-shows the exact SQL and the data-loss warnings before a risky change runs.
+What it does:
+
+- **Design a schema in the browser.** 17 field types, including relations that
+  become real foreign keys. Renames are real `ALTER ... RENAME`, so the database
+  stays readable from a BI tool.
+- **Change a field's type with data already in it.** Never `ALTER COLUMN ... TYPE`
+  — add a temp column, backfill through a whitelisted cast, drop, rename. The
+  designer shows the exact SQL and any data-loss warning *before* it runs, and a
+  destructive change needs a second, explicit confirmation.
+- **Auto-generated list and form.** No per-table view definition: the inputs come
+  from the field types, and adding a field adds a row to the form.
+- **Formula fields.** ~35 functions, a dependency graph so a formula reading
+  another evaluates second, and cycles caught when the field is defined. They are
+  plain columns, so you can filter and sort on them.
+- **Roles.** Per-table create/read/update/delete, per-field hidden/read/write, and
+  row-level filters that apply to reads, updates and deletes alike. The UI can
+  impersonate a role so you can check a setup without logging out.
 
 ## Running it
 
@@ -78,26 +90,43 @@ npm run db:up        # Postgres 16 on port 5440
 npm start            # API on http://localhost:4400
 ```
 
-In a second terminal:
+Then, in a second terminal:
 
 ```bash
-npm run demo         # builds a small app end to end and prints what happens
+cd web
+npm install
+npm start            # UI on http://localhost:4200, proxied to the API
+```
+
+Or skip the UI and watch it work in the terminal:
+
+```bash
+cd api && npm run demo
 ```
 
 Tests:
 
 ```bash
-npm test             # 257 unit tests, no database needed
-npm run test:db      # 306 tests, adds integration against live Postgres
+cd api
+npm test             # 415 unit tests, no database needed
+npm run test:db      # 500 tests, adds integration against live Postgres
 npm run typecheck
+
+cd ../web
+npm run build
+npm run smoke        # 31 checks driving the real UI in headless Chrome
 ```
 
-There is no build step. Node 24 executes the TypeScript directly.
+The API has no build step — Node 24 executes the TypeScript directly.
 
 ## Stack
 
-TypeScript (strict, ESM) on Node 24 · Express 5 · Postgres 16 · vitest ·
-Angular from Phase 3.
+| Layer | Choice |
+|---|---|
+| API | TypeScript (strict, ESM) on Node 24, Express 5 |
+| DB | Postgres 16 |
+| Web | Angular 22, standalone components and signals, hand-written SCSS |
+| Tests | vitest, plus a CDP-driven browser smoke test |
 
 ## A tour of the code
 
@@ -118,8 +147,18 @@ api/src/
     values.ts     JSON -> bind values, with per-field errors
     query.ts      the query builder
     service.ts    plus translating PG constraint violations back to fields
+  formula/      the expression engine
+    parser.ts     tokeniser and Pratt parser
+    functions.ts  the function library and its coercion rules
+    evaluate.ts   evaluating one expression against one row
+    dependencies.ts  ordering, cycle detection, computing a whole row
+  permissions/  roles, field access, row filters
   schema/       the designer's backend: catalog and DDL in one transaction
   http/         Express routes, thin by design
+
+web/src/app/
+  core/         API client, models, the per-app schema store
+  pages/        app list, shell, designer, records, roles, and two dialogs
 ```
 
 ## Picking this up
