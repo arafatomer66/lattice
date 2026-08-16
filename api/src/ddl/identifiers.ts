@@ -123,3 +123,71 @@ export function tempColumnName(name: string): string {
   const suffix = '__lattice_tmp';
   return `${name.slice(0, MAX_IDENT_LENGTH - suffix.length)}${suffix}`;
 }
+
+/** FNV-1a. Only used to disambiguate truncated constraint names, never for security. */
+function shortHash(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(36).padStart(7, '0').slice(0, 7);
+}
+
+export type ConstraintKind = 'pk' | 'uq' | 'ck' | 'fk' | 'ix';
+
+/**
+ * Deterministic constraint and index names, so a later `DROP CONSTRAINT` can
+ * find what an earlier `ADD CONSTRAINT` created without querying the catalog.
+ *
+ * Postgres caps identifiers at 63 bytes and silently truncates longer ones,
+ * which would let two different constraints collapse onto the same name. When
+ * the natural name does not fit we truncate and append a hash of the full name
+ * instead, keeping it unique and still stable across runs.
+ */
+export function constraintName(kind: ConstraintKind, table: string, column?: string): string {
+  const natural = column ? `${kind}_${table}_${column}` : `${kind}_${table}`;
+  if (natural.length <= MAX_IDENT_LENGTH) return natural;
+
+  const suffix = `_${shortHash(natural)}`;
+  return `${natural.slice(0, MAX_IDENT_LENGTH - suffix.length).replace(/_+$/, '')}${suffix}`;
+}
+
+/**
+ * Defaults cannot be bound as parameters, so they are inlined into DDL. The
+ * metadata model says the value arrives pre-validated, but this is the last
+ * point before it becomes executable SQL, so it gets checked again here.
+ *
+ * Only literal forms and a small allowlist of nullary functions are permitted.
+ * Anything else — a subquery, a cast chain, a function with arguments — is
+ * refused rather than escaped, for the same reason `quoteIdent` refuses.
+ */
+const SAFE_DEFAULT_FUNCTIONS = new Set([
+  'now()',
+  'current_date',
+  'current_time',
+  'current_timestamp',
+  'gen_random_uuid()',
+]);
+
+const NUMERIC_LITERAL = /^-?[0-9]+(\.[0-9]+)?$/;
+const STRING_LITERAL = /^'([^']|'')*'$/;
+const ARRAY_LITERAL = /^ARRAY\[\s*('([^']|'')*'\s*(,\s*'([^']|'')*'\s*)*)?\]$/i;
+
+export function isSafeDefault(value: string): boolean {
+  const v = value.trim();
+  if (v === '') return false;
+  if (NUMERIC_LITERAL.test(v)) return true;
+  if (STRING_LITERAL.test(v)) return true;
+  if (ARRAY_LITERAL.test(v)) return true;
+  if (['true', 'false', 'null'].includes(v.toLowerCase())) return true;
+  return SAFE_DEFAULT_FUNCTIONS.has(v.toLowerCase());
+}
+
+export function assertSafeDefault(value: string): string {
+  const v = value.trim();
+  if (!isSafeDefault(v)) {
+    throw new Error(`Unsafe SQL default expression: ${JSON.stringify(value)}`);
+  }
+  return v;
+}

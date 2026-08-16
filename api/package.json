@@ -3,21 +3,33 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --watch src/main.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:db": "LATTICE_TEST_DB=1 vitest run",
     "typecheck": "tsc --noEmit",
-    "db:up": "docker compose -f ../docker-compose.yml up -d",
-    "db:down": "docker compose -f ../docker-compose.yml down"
+    "db:up": "docker compose -f ../docker-compose.yml up -d --wait",
+    "db:down": "docker compose -f ../docker-compose.yml down",
+    "db:reset": "docker compose -f ../docker-compose.yml down -v && docker compose -f ../docker-compose.yml up -d --wait",
+    "demo": "node scripts/demo.ts"
   },
   "dependencies": {
+    "express": "^5.2.1",
     "pg": "^8.13.1"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.11.10",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.10"
+  },
+  "optionalDependencies": {
+    "@rolldown/binding-darwin-arm64": "^1.2.4"
   }
 }

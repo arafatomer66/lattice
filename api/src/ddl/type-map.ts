@@ -1,5 +1,5 @@
-import type { FieldDef, FieldType } from '../metadata/types.js';
-import { quoteIdent, quoteLiteral } from './identifiers.js';
+import type { FieldDef, FieldType } from '../metadata/types.ts';
+import { quoteIdent, quoteLiteral } from './identifiers.ts';
 
 /**
  * Field type -> Postgres type, plus the rules for moving between them.
